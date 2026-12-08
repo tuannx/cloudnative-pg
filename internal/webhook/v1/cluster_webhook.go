@@ -249,6 +249,7 @@ func (v *ClusterCustomValidator) validateClusterChanges(r, old *apiv1.Cluster) (
 		v.validateReplicationSlotsChange,
 		v.validateWALLevelChange,
 		v.validateReplicaClusterChange,
+		v.validateFailoverQuorumChange,
 	}
 	for _, validate := range validations {
 		allErrs = append(allErrs, validate(r, old)...)
@@ -1193,7 +1194,58 @@ func (v *ClusterCustomValidator) validateFailoverQuorum(r *apiv1.Cluster) field.
 		result = append(result, err)
 	}
 
+	// Initialized clusters only get a warning: the reconciler validates them
+	// too and would stop reconciling them.
+	if hasFailoverQuorumWildcard(r) && !r.IsInitialized() {
+		result = append(result, failoverQuorumWildcardError(cfg))
+	}
+
 	return result
+}
+
+// validateFailoverQuorumChange rejects an update that introduces the "*"
+// wildcard in the standby names of a cluster using failover quorum.
+func (v *ClusterCustomValidator) validateFailoverQuorumChange(r, old *apiv1.Cluster) field.ErrorList {
+	// Not initialized yet: validateFailoverQuorum already rejects it.
+	if !r.IsInitialized() || !hasFailoverQuorumWildcard(r) || hasFailoverQuorumWildcard(old) {
+		return nil
+	}
+
+	return field.ErrorList{failoverQuorumWildcardError(r.Spec.PostgresConfiguration.Synchronous)}
+}
+
+// hasFailoverQuorumWildcard is true when failover quorum is enabled and the
+// user-defined standby names contain "*".
+func hasFailoverQuorumWildcard(r *apiv1.Cluster) bool {
+	if !r.IsFailoverQuorumActive() {
+		return false
+	}
+
+	cfg := r.Spec.PostgresConfiguration.Synchronous
+	return slices.Contains(cfg.StandbyNamesPre, "*") || slices.Contains(cfg.StandbyNamesPost, "*")
+}
+
+func failoverQuorumWildcardError(cfg *apiv1.SynchronousReplicaConfiguration) *field.Error {
+	return field.Invalid(
+		field.NewPath("spec", "postgresql", "synchronous"),
+		cfg,
+		"Invalid failoverQuorum configuration: \"*\" is not allowed in "+
+			"spec.postgresql.synchronous.standbyNamesPre and spec.postgresql.synchronous.standbyNamesPost, "+
+			"because PostgreSQL lets any standby match it and the failover quorum cannot be computed.",
+	)
+}
+
+func getFailoverQuorumWildcardWarnings(r *apiv1.Cluster) admission.Warnings {
+	if !hasFailoverQuorumWildcard(r) {
+		return nil
+	}
+
+	return admission.Warnings{
+		"spec.postgresql.synchronous lists \"*\" in standbyNamesPre or standbyNamesPost with " +
+			"failoverQuorum enabled. PostgreSQL lets any standby match \"*\", so the failover quorum " +
+			"cannot be computed and a failover can promote an instance that misses acknowledged " +
+			"transactions. Remove \"*\" as soon as possible.",
+	}
 }
 
 // postgresParameterNameRegex matches a valid PostgreSQL configuration
@@ -1215,6 +1267,7 @@ func (v *ClusterCustomValidator) validateConfiguration(r *apiv1.Cluster) field.E
 	// We cannot have both old-style synchronous replica configuration
 	// and new-style synchronous replica configuration
 	haveOldStyleSyncReplicaConfig := r.Spec.PostgresConfiguration.Synchronous != nil
+	//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 	haveNewStyleSyncReplicaConfig := r.Spec.MinSyncReplicas > 0 || r.Spec.MaxSyncReplicas > 0
 	if haveOldStyleSyncReplicaConfig && haveNewStyleSyncReplicaConfig {
 		result = append(result,
@@ -1347,6 +1400,7 @@ func (v *ClusterCustomValidator) validateConfiguration(r *apiv1.Cluster) field.E
 		r.Spec.PostgresConfiguration, r.Spec.WalStorage.GetSizeOrNil())...)
 
 	if err := validateSyncReplicaElectionConstraint(
+		//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 		r.Spec.PostgresConfiguration.SyncReplicaElectionConstraint,
 	); err != nil {
 		result = append(result, err)
@@ -1741,6 +1795,7 @@ func (v *ClusterCustomValidator) validatePrimaryUpdateStrategy(r *apiv1.Cluster)
 func (v *ClusterCustomValidator) validateMaxSyncReplicas(r *apiv1.Cluster) field.ErrorList {
 	var result field.ErrorList
 
+	//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 	if r.Spec.MaxSyncReplicas < 0 {
 		result = append(result, field.Invalid(
 			field.NewPath("spec", "maxSyncReplicas"),
@@ -1748,9 +1803,11 @@ func (v *ClusterCustomValidator) validateMaxSyncReplicas(r *apiv1.Cluster) field
 			"maxSyncReplicas must be a non negative integer"))
 	}
 
+	//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 	if r.Spec.MaxSyncReplicas >= r.Spec.Instances {
 		result = append(result, field.Invalid(
 			field.NewPath("spec", "maxSyncReplicas"),
+			//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 			r.Spec.MaxSyncReplicas,
 			"maxSyncReplicas must be lower than the number of instances"))
 	}
@@ -1762,6 +1819,7 @@ func (v *ClusterCustomValidator) validateMaxSyncReplicas(r *apiv1.Cluster) field
 func (v *ClusterCustomValidator) validateMinSyncReplicas(r *apiv1.Cluster) field.ErrorList {
 	var result field.ErrorList
 
+	//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 	if r.Spec.MinSyncReplicas < 0 {
 		result = append(result, field.Invalid(
 			field.NewPath("spec", "minSyncReplicas"),
@@ -1769,9 +1827,11 @@ func (v *ClusterCustomValidator) validateMinSyncReplicas(r *apiv1.Cluster) field
 			"minSyncReplicas must be a non negative integer"))
 	}
 
+	//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 	if r.Spec.MinSyncReplicas > r.Spec.MaxSyncReplicas {
 		result = append(result, field.Invalid(
 			field.NewPath("spec", "minSyncReplicas"),
+			//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 			r.Spec.MinSyncReplicas,
 			"minSyncReplicas cannot be greater than maxSyncReplicas"))
 	}
@@ -2833,7 +2893,10 @@ func (v *ClusterCustomValidator) getAdmissionWarnings(r *apiv1.Cluster) admissio
 	list = append(list, getMonitoringFieldsWarnings(r)...)
 	list = append(list, getDeprecatedMonitoringFieldsWarnings(r)...)
 	list = append(list, getSynchronousReplicationWarnings(r)...)
+	list = append(list, getLegacySynchronousReplicationWarnings(r)...)
 	list = append(list, getPrimaryIsolationTimingWarnings(r)...)
+	list = append(list, getSkipEmptyWalArchiveCheckWarnings(r)...)
+	list = append(list, getFailoverQuorumWildcardWarnings(r)...)
 	return append(list, getFailureDomainTopologyWarnings(r)...)
 }
 
@@ -3015,6 +3078,29 @@ func (v *ClusterCustomValidator) validateHibernationAnnotation(r *apiv1.Cluster)
 				utils.HibernationAnnotationValueOn,
 				utils.HibernationAnnotationValueOff,
 			),
+		),
+	}
+}
+
+// getSkipEmptyWalArchiveCheckWarnings warns when the skipEmptyWalArchiveCheck
+// annotation has a value other than "enabled" or "disabled". This is a warning
+// and not a validation error because the reconciliation loop validates existing
+// clusters too, and would stop reconciling a cluster that already has such a value.
+func getSkipEmptyWalArchiveCheckWarnings(r *apiv1.Cluster) admission.Warnings {
+	value, ok := r.Annotations[utils.SkipEmptyWalArchiveCheck]
+	isKnownValue := value == string(utils.AnnotationStatusEnabled) ||
+		value == string(utils.AnnotationStatusDisabled)
+	if !ok || isKnownValue {
+		return nil
+	}
+
+	return admission.Warnings{
+		fmt.Sprintf("%s is set to %q, which does not skip the empty WAL archive check. "+
+			"Allowed values are %q and %q",
+			field.NewPath("metadata", "annotations", utils.SkipEmptyWalArchiveCheck),
+			value,
+			utils.AnnotationStatusEnabled,
+			utils.AnnotationStatusDisabled,
 		),
 	}
 }
@@ -3329,6 +3415,7 @@ func getSynchronousReplicationWarnings(r *apiv1.Cluster) admission.Warnings {
 		return nil
 	}
 
+	//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 	if r.Spec.MinSyncReplicas > 0 {
 		return nil
 	}
@@ -3337,6 +3424,39 @@ func getSynchronousReplicationWarnings(r *apiv1.Cluster) admission.Warnings {
 		"This cluster has no synchronous replication configured. " +
 			"A primary failure can cause data loss for transactions not yet replicated. " +
 			"Consider configuring .spec.postgresql.synchronous to protect against data loss.",
+	}
+}
+
+// getLegacySynchronousReplicationWarnings warns users who still rely on the
+// legacy synchronous replication method, based on `.spec.minSyncReplicas`
+// and `.spec.maxSyncReplicas`, and on the options that only apply to it.
+func getLegacySynchronousReplicationWarnings(r *apiv1.Cluster) admission.Warnings {
+	var paths []string
+
+	//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
+	if r.Spec.MinSyncReplicas > 0 {
+		paths = append(paths, field.NewPath("spec", "minSyncReplicas").String())
+	}
+
+	//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
+	if r.Spec.MaxSyncReplicas > 0 {
+		paths = append(paths, field.NewPath("spec", "maxSyncReplicas").String())
+	}
+
+	//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
+	if r.Spec.PostgresConfiguration.SyncReplicaElectionConstraint.Enabled {
+		paths = append(paths, field.NewPath("spec", "postgresql", "syncReplicaElectionConstraint").String())
+	}
+
+	if len(paths) == 0 {
+		return nil
+	}
+
+	return admission.Warnings{
+		fmt.Sprintf("The legacy synchronous replication configuration is deprecated and will be "+
+			"completely removed in CloudNativePG 1.33.0. Found usage in: %s. "+
+			"Please migrate existing clusters to .spec.postgresql.synchronous.",
+			strings.Join(paths, ", ")),
 	}
 }
 

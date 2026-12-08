@@ -67,6 +67,7 @@ import (
 	"github.com/cloudnative-pg/cloudnative-pg/pkg/reconciler/persistentvolumeclaim"
 	"github.com/cloudnative-pg/cloudnative-pg/pkg/reconciler/podselector"
 	"github.com/cloudnative-pg/cloudnative-pg/pkg/reconciler/replicaclusterswitch"
+	"github.com/cloudnative-pg/cloudnative-pg/pkg/resources/status"
 	"github.com/cloudnative-pg/cloudnative-pg/pkg/specs"
 	"github.com/cloudnative-pg/cloudnative-pg/pkg/utils"
 )
@@ -223,6 +224,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	ctx = cluster.SetInContext(ctx)
+	ctx = status.WithReconciledGeneration(ctx, cluster.Generation)
 
 	// Load the plugins required to bootstrap and reconcile this cluster
 	enabledPluginNames := getPluginsNeededForReconcile(cluster)
@@ -596,6 +598,15 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, cluster *apiv1.Cluste
 		return *result, nil
 	}
 
+	// No switchover or failover is in progress and none was just triggered
+	// this pass (both cases returned above), so it is safe to contain any
+	// replica confirmed diverged: it is kept fenced on every pass.
+	if err := r.reconcileDivergedReplicaContainment(
+		ctx, cluster, resources.pvcs.Items, resources.instances.Items,
+	); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// Updates all the objects managed by the controller
 	res, err := r.reconcileResources(ctx, cluster, resources, instancesStatus)
 	if err != nil || !res.IsZero() {
@@ -654,20 +665,24 @@ func (r *ClusterReconciler) evaluatePodReadinessGuards(
 
 	contextLogger := log.FromContext(ctx)
 
-	firstInstance := instancesStatus.Items[0]
-	hasHTTPStatus := firstInstance.HasHTTPStatus()
-	isPodReady := firstInstance.IsPodReady
+	// A diverged replica is never elected, so it must not hold the guard back:
+	// it never becomes ready and its containment runs later in the reconciliation
+	if candidates := instancesStatus.ExcludingDiverged(); candidates.Len() > 0 {
+		firstInstance := candidates.Items[0]
+		hasHTTPStatus := firstInstance.HasHTTPStatus()
+		isPodReady := firstInstance.IsPodReady
 
-	if hasHTTPStatus && !isPodReady && !firstInstance.IsFenced {
-		// The readiness probe status from the kubelet has not been refreshed
-		// yet, so we wait rather than electing a primary that Kubernetes will
-		// refuse to route traffic to.
-		contextLogger.Info(
-			"Waiting for the Kubelet to refresh the readiness probe",
-			"instanceName", firstInstance.Pod.Name,
-			"hasHTTPStatus", hasHTTPStatus,
-			"isPodReady", isPodReady)
-		return ctrl.Result{RequeueAfter: 10 * time.Second}
+		if hasHTTPStatus && !isPodReady && !firstInstance.IsFenced {
+			// The readiness probe status from the kubelet has not been refreshed
+			// yet, so we wait rather than electing a primary that Kubernetes will
+			// refuse to route traffic to.
+			contextLogger.Info(
+				"Waiting for the Kubelet to refresh the readiness probe",
+				"instanceName", firstInstance.Pod.Name,
+				"hasHTTPStatus", hasHTTPStatus,
+				"isPodReady", isPodReady)
+			return ctrl.Result{RequeueAfter: 10 * time.Second}
+		}
 	}
 
 	if cluster.Status.CurrentPrimary != "" &&
@@ -788,7 +803,11 @@ func (r *ClusterReconciler) handleSwitchover(
 		contextLogger.Info("All instances ready, will proceed",
 			"currentPrimary", cluster.Status.CurrentPrimary,
 			"targetPrimary", cluster.Status.TargetPrimary)
-		if err := r.RegisterPhase(ctx, cluster, apiv1.PhaseHealthy, ""); err != nil {
+		// Only the phase: the loop goes on, and the Ready condition is set at
+		// the end, after reconcileResources has evaluated the generation.
+		if err := status.PatchWithOptimisticLock(
+			ctx, r.Client, cluster, status.SetPhase(apiv1.PhaseHealthy, ""),
+		); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -1018,7 +1037,7 @@ func (r *ClusterReconciler) reconcileResources(
 				ctx,
 				cluster,
 				apiv1.PhaseWaitingForInstancesToBeActive,
-				"Some instances are not yet active. Please wait.",
+				"Some instances are not yet active. Check the conditions for further details.",
 			); err != nil {
 				return ctrl.Result{}, err
 			}

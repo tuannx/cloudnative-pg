@@ -2003,8 +2003,10 @@ var _ = Describe("Number of synchronous replicas", func() {
 		It("can't have both new-style configuration and legacy one", func() {
 			cluster := &apiv1.Cluster{
 				Spec: apiv1.ClusterSpec{
-					Instances:       3,
+					Instances: 3,
+					//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 					MinSyncReplicas: 1,
+					//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 					MaxSyncReplicas: 2,
 					PostgresConfiguration: apiv1.PostgresConfiguration{
 						Synchronous: &apiv1.SynchronousReplicaConfiguration{
@@ -2021,7 +2023,8 @@ var _ = Describe("Number of synchronous replicas", func() {
 		It("should be a positive integer", func() {
 			cluster := &apiv1.Cluster{
 				Spec: apiv1.ClusterSpec{
-					Instances:       3,
+					Instances: 3,
+					//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 					MaxSyncReplicas: -3,
 				},
 			}
@@ -2031,7 +2034,8 @@ var _ = Describe("Number of synchronous replicas", func() {
 		It("should not be equal than the number of replicas", func() {
 			cluster := &apiv1.Cluster{
 				Spec: apiv1.ClusterSpec{
-					Instances:       3,
+					Instances: 3,
+					//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 					MaxSyncReplicas: 3,
 				},
 			}
@@ -2041,7 +2045,8 @@ var _ = Describe("Number of synchronous replicas", func() {
 		It("should not be greater than the number of replicas", func() {
 			cluster := &apiv1.Cluster{
 				Spec: apiv1.ClusterSpec{
-					Instances:       3,
+					Instances: 3,
+					//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 					MaxSyncReplicas: 5,
 				},
 			}
@@ -2051,7 +2056,8 @@ var _ = Describe("Number of synchronous replicas", func() {
 		It("can be zero", func() {
 			cluster := &apiv1.Cluster{
 				Spec: apiv1.ClusterSpec{
-					Instances:       3,
+					Instances: 3,
+					//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 					MaxSyncReplicas: 0,
 				},
 			}
@@ -2061,7 +2067,8 @@ var _ = Describe("Number of synchronous replicas", func() {
 		It("can be lower than the number of replicas", func() {
 			cluster := &apiv1.Cluster{
 				Spec: apiv1.ClusterSpec{
-					Instances:       3,
+					Instances: 3,
+					//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 					MaxSyncReplicas: 2,
 				},
 			}
@@ -5505,6 +5512,64 @@ var _ = Describe("Validate hibernation", func() {
 	})
 })
 
+var _ = Describe("Validate skipEmptyWalArchiveCheck", func() {
+	var v *ClusterCustomValidator
+	BeforeEach(func() {
+		v = &ClusterCustomValidator{}
+	})
+
+	newCluster := func(value string) *apiv1.Cluster {
+		return &apiv1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{
+					utils.SkipEmptyWalArchiveCheck: value,
+				},
+			},
+		}
+	}
+
+	annotationPath := field.NewPath("metadata", "annotations", utils.SkipEmptyWalArchiveCheck).String()
+
+	It("should not warn if the annotation is not set", func() {
+		Expect(getSkipEmptyWalArchiveCheckWarnings(&apiv1.Cluster{})).To(BeEmpty())
+	})
+
+	DescribeTable("should not warn if the annotation has an allowed value",
+		func(value utils.AnnotationStatus) {
+			Expect(getSkipEmptyWalArchiveCheckWarnings(newCluster(string(value)))).To(BeEmpty())
+		},
+		Entry("enabled", utils.AnnotationStatusEnabled),
+		Entry("disabled", utils.AnnotationStatusDisabled),
+	)
+
+	DescribeTable("should warn and list the allowed values if the annotation has any other value",
+		func(value string) {
+			warnings := getSkipEmptyWalArchiveCheckWarnings(newCluster(value))
+			Expect(warnings).To(HaveLen(1))
+			Expect(warnings[0]).To(ContainSubstring(annotationPath))
+			Expect(warnings[0]).To(ContainSubstring(`%q`, value))
+			Expect(warnings[0]).To(ContainSubstring(`"enabled"`))
+			Expect(warnings[0]).To(ContainSubstring(`"disabled"`))
+		},
+		Entry("a misspelled value", "enable"),
+		Entry("an empty value", ""),
+	)
+
+	// The reconciliation loop validates existing clusters as if they were being
+	// created, and stops reconciling a cluster that fails validation.
+	It("is a warning and not an error", func() {
+		cluster := newCluster("enable")
+		cluster.Name = "cluster-example"
+		cluster.Spec.Instances = 3
+		cluster.Spec.StorageConfiguration.Size = "1Gi"
+		cluster.SetDefaults()
+
+		warnings, err := v.ValidateCreate(context.Background(), cluster)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(warnings).To(ContainElement(ContainSubstring(annotationPath)))
+	})
+})
+
 var _ = Describe("validateManagedServices", func() {
 	var cluster *apiv1.Cluster
 	var v *ClusterCustomValidator
@@ -7044,6 +7109,77 @@ var _ = Describe("failoverQuorum validation", func() {
 		errList := v.validateFailoverQuorum(cluster)
 		Expect(errList).To(HaveLen(1))
 	})
+
+	Context("with the wildcard in the standby names", func() {
+		newCluster := func(pre, post []string, failoverQuorum bool) *apiv1.Cluster {
+			return &apiv1.Cluster{
+				Spec: apiv1.ClusterSpec{
+					Instances: 3,
+					PostgresConfiguration: apiv1.PostgresConfiguration{
+						Synchronous: &apiv1.SynchronousReplicaConfiguration{
+							Number:           2,
+							StandbyNamesPre:  pre,
+							StandbyNamesPost: post,
+							FailoverQuorum:   failoverQuorum,
+						},
+					},
+				},
+			}
+		}
+
+		initialized := []metav1.Condition{{
+			Type:   string(apiv1.ConditionInitialized),
+			Status: metav1.ConditionTrue,
+		}}
+
+		DescribeTable("rejects the wildcard on a cluster that is not initialized",
+			func(pre, post []string) {
+				Expect(v.validateFailoverQuorum(newCluster(pre, post, false))).To(BeEmpty())
+				Expect(v.validateFailoverQuorum(newCluster(pre, post, true))).To(HaveLen(1))
+			},
+			Entry("in standbyNamesPre", []string{"*"}, nil),
+			Entry("in standbyNamesPost", nil, []string{"*"}),
+		)
+
+		It("accepts the wildcard on an initialized cluster and warns about it", func() {
+			cluster := newCluster([]string{"*"}, nil, true)
+			cluster.Status.Conditions = initialized
+
+			Expect(v.validateFailoverQuorum(cluster)).To(BeEmpty())
+			Expect(v.getAdmissionWarnings(cluster)).To(ContainElement(ContainSubstring(`"*"`)))
+			Expect(v.getAdmissionWarnings(newCluster([]string{"*"}, nil, false))).
+				ToNot(ContainElement(ContainSubstring(`"*"`)))
+		})
+
+		It("rejects an update that introduces it", func() {
+			running := func(pre []string, failoverQuorum bool) *apiv1.Cluster {
+				cluster := newCluster(pre, nil, failoverQuorum)
+				cluster.Status.Conditions = initialized
+				return cluster
+			}
+
+			Expect(v.validateClusterChanges(running([]string{"*"}, true), running([]string{"*"}, true))).
+				To(BeEmpty())
+			Expect(v.validateClusterChanges(running([]string{"*"}, false), running(nil, true))).
+				To(BeEmpty())
+			Expect(v.validateClusterChanges(running([]string{"*"}, true), running(nil, true))).
+				To(HaveLen(1))
+			Expect(v.validateClusterChanges(running([]string{"*"}, true), running([]string{"*"}, false))).
+				To(HaveLen(1))
+		})
+
+		It("reports the wildcard error once on a cluster that is not initialized", func() {
+			updated := newCluster([]string{"*"}, nil, true)
+			errs := append(v.validate(updated), v.validateClusterChanges(updated, newCluster(nil, nil, true))...)
+			var wildcardErrs field.ErrorList
+			for _, err := range errs {
+				if strings.Contains(err.Detail, `"*"`) {
+					wildcardErrs = append(wildcardErrs, err)
+				}
+			}
+			Expect(wildcardErrs).To(HaveLen(1))
+		})
+	})
 })
 
 var _ = Describe("podSelectorRefs validation", func() {
@@ -7336,7 +7472,8 @@ var _ = Describe("getSynchronousReplicationWarnings", func() {
 	It("returns no warning when the legacy synchronous replication API is configured", func() {
 		cluster := &apiv1.Cluster{
 			Spec: apiv1.ClusterSpec{
-				Instances:       3,
+				Instances: 3,
+				//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 				MinSyncReplicas: 1,
 			},
 		}
@@ -7351,7 +7488,8 @@ var _ = Describe("getSynchronousReplicationWarnings", func() {
 		// not guarantee durability.
 		cluster := &apiv1.Cluster{
 			Spec: apiv1.ClusterSpec{
-				Instances:       3,
+				Instances: 3,
+				//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
 				MaxSyncReplicas: 2,
 			},
 		}
@@ -7389,6 +7527,54 @@ var _ = Describe("getSynchronousReplicationWarnings", func() {
 		updateWarnings, _ := v.ValidateUpdate(context.Background(), cluster, cluster)
 		Expect(updateWarnings).To(ContainElement(ContainSubstring("no synchronous replication configured")))
 	})
+})
+
+var _ = Describe("getLegacySynchronousReplicationWarnings", func() {
+	It("returns no warning when only the current synchronous replication API is configured", func() {
+		cluster := &apiv1.Cluster{
+			Spec: apiv1.ClusterSpec{
+				Instances: 3,
+				PostgresConfiguration: apiv1.PostgresConfiguration{
+					Synchronous: &apiv1.SynchronousReplicaConfiguration{
+						Method: apiv1.SynchronousReplicaConfigurationMethodAny,
+						Number: 1,
+					},
+				},
+			},
+		}
+		Expect(getLegacySynchronousReplicationWarnings(cluster)).To(BeEmpty())
+	})
+
+	DescribeTable("lists the legacy fields in use in a single warning",
+		func(configure func(*apiv1.Cluster), expectedPaths string) {
+			cluster := &apiv1.Cluster{Spec: apiv1.ClusterSpec{Instances: 3}}
+			configure(cluster)
+
+			warnings := getLegacySynchronousReplicationWarnings(cluster)
+			Expect(warnings).To(HaveLen(1))
+			Expect(warnings[0]).To(ContainSubstring("Found usage in: " + expectedPaths + "."))
+		},
+		Entry("minSyncReplicas", func(c *apiv1.Cluster) {
+			//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
+			c.Spec.MinSyncReplicas = 1
+		}, "spec.minSyncReplicas"),
+		Entry("maxSyncReplicas", func(c *apiv1.Cluster) {
+			//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
+			c.Spec.MaxSyncReplicas = 2
+		}, "spec.maxSyncReplicas"),
+		Entry("syncReplicaElectionConstraint", func(c *apiv1.Cluster) {
+			//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
+			c.Spec.PostgresConfiguration.SyncReplicaElectionConstraint.Enabled = true
+		}, "spec.postgresql.syncReplicaElectionConstraint"),
+		Entry("all of them", func(c *apiv1.Cluster) {
+			//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
+			c.Spec.MinSyncReplicas = 1
+			//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
+			c.Spec.MaxSyncReplicas = 2
+			//nolint:staticcheck // legacy synchronous replication, deprecated but still supported until 1.33
+			c.Spec.PostgresConfiguration.SyncReplicaElectionConstraint.Enabled = true
+		}, "spec.minSyncReplicas, spec.maxSyncReplicas, spec.postgresql.syncReplicaElectionConstraint"),
+	)
 })
 
 var _ = Describe("getFailureDomainTopologyWarnings", func() {

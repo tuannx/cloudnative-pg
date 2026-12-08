@@ -22,6 +22,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -31,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv1 "github.com/cloudnative-pg/cloudnative-pg/api/v1"
 	"github.com/cloudnative-pg/cloudnative-pg/pkg/certs"
@@ -42,6 +44,17 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
+
+// podsChange alters the Pods of a cluster before its status is updated
+type podsChange func(pods []corev1.Pod) []corev1.Pod
+
+// changePrimary applies a change to the primary Pod only
+func changePrimary(change func(pod *corev1.Pod)) podsChange {
+	return func(pods []corev1.Pod) []corev1.Pod {
+		change(&pods[0])
+		return pods
+	}
+}
 
 var _ = Describe("cluster_status unit tests", func() {
 	var env *testingEnvironment
@@ -122,6 +135,94 @@ var _ = Describe("cluster_status unit tests", func() {
 		})
 	})
 
+	DescribeTable("resetUnavailableTargetPrimary with a switchover or a failover in progress",
+		func(ctx SpecContext, pendingFailover, replicaReady bool, changePods podsChange, expectReset bool) {
+			namespace := newFakeNamespace(env.client)
+			cluster := newFakeCNPGCluster(env.client, namespace)
+			pods := generateFakeClusterPods(env.client, cluster, true)
+			for i := range pods {
+				if i != 1 || !replicaReady {
+					pods[i].Status.Conditions = nil
+				}
+			}
+
+			primary, replica := pods[0].Name, pods[1].Name
+			if changePods != nil {
+				pods = changePods(pods)
+			}
+
+			target := replica
+			if pendingFailover {
+				target = apiv1.PendingFailoverMarker
+			}
+			cluster.Status.CurrentPrimary = primary
+			cluster.Status.TargetPrimary = target
+
+			cluster.Status.ReadyInstances = utils.CountReadyPods(utils.FilterActivePods(pods))
+
+			env.clusterReconciler.resetUnavailableTargetPrimary(ctx, cluster,
+				&managedResources{instances: corev1.PodList{Items: pods}})
+
+			if expectReset {
+				target = primary
+			}
+			Expect(cluster.Status.TargetPrimary).To(Equal(target))
+		},
+		Entry("cancels a switchover when no instance is ready", false, false, nil, true),
+		Entry("keeps a switchover when the target is ready", false, true, nil, false),
+		Entry("cancels a pending failover when no instance is ready", true, false, nil, true),
+		Entry("keeps a pending failover when a replica is ready", true, true, nil, false),
+		Entry("cancels a pending failover when the primary is starting", true, false,
+			changePrimary(func(pod *corev1.Pod) { pod.Status.Phase = corev1.PodPending }), true),
+		Entry("keeps a pending failover when the primary is being deleted", true, false,
+			changePrimary(func(pod *corev1.Pod) { pod.DeletionTimestamp = &metav1.Time{Time: time.Now()} }), false),
+		Entry("keeps a pending failover when the primary was evicted", true, false,
+			changePrimary(func(pod *corev1.Pod) { pod.Status.Phase = corev1.PodFailed }), false),
+		Entry("keeps a pending failover when the primary Pod is missing", true, false,
+			func(pods []corev1.Pod) []corev1.Pod { return pods[1:] }, false),
+	)
+
+	// A canceled switchover leaves a marker as current primary, and the old
+	// primary as target. An old primary that can start again stays the target.
+	// One whose Pod is gone gives the target up.
+	DescribeTable("resetUnavailableTargetPrimary with a canceled switchover",
+		func(ctx SpecContext, replicaReady bool, changePods podsChange, expectReset bool) {
+			namespace := newFakeNamespace(env.client)
+			cluster := newFakeCNPGCluster(env.client, namespace)
+			pods := generateFakeClusterPods(env.client, cluster, true)
+			for i := range pods {
+				// pods[0] is the old primary, pods[1] the replica
+				if i != 1 || !replicaReady {
+					pods[i].Status.Conditions = nil
+				}
+			}
+
+			target := pods[0].Name
+			if changePods != nil {
+				pods = changePods(pods)
+			}
+			cluster.Status.CurrentPrimary = apiv1.CanceledSwitchoverMarker
+			cluster.Status.TargetPrimary = target
+			cluster.Status.ReadyInstances = utils.CountReadyPods(utils.FilterActivePods(pods))
+
+			env.clusterReconciler.resetUnavailableTargetPrimary(ctx, cluster,
+				&managedResources{instances: corev1.PodList{Items: pods}})
+
+			if expectReset {
+				target = apiv1.CanceledSwitchoverMarker
+			}
+			Expect(cluster.Status.TargetPrimary).To(Equal(target))
+		},
+		Entry("keeps the old primary when no instance is ready", false, nil, false),
+		Entry("keeps the old primary when a replica is ready", true, nil, false),
+		Entry("gives up an old primary being deleted when a replica is ready", true,
+			changePrimary(func(pod *corev1.Pod) { pod.DeletionTimestamp = &metav1.Time{Time: time.Now()} }), true),
+		Entry("gives up a missing old primary when a replica is ready", true,
+			func(pods []corev1.Pod) []corev1.Pod { return pods[1:] }, true),
+		Entry("gives up a missing old primary when no instance is ready", false,
+			func(pods []corev1.Pod) []corev1.Pod { return pods[1:] }, true),
+	)
+
 	It("makes sure RegisterPhase works correctly", func() {
 		const phaseReason = "testing"
 		ctx := context.Background()
@@ -142,6 +243,27 @@ var _ = Describe("cluster_status unit tests", func() {
 			Expect(remoteCluster.Status.Phase).To(Equal(apiv1.PhaseSwitchover))
 			Expect(remoteCluster.Status.PhaseReason).To(Equal(phaseReason))
 		})
+	})
+
+	It("does not set the Ready condition when an in-place primary restart completes", func() {
+		ctx := context.Background()
+		namespace := newFakeNamespace(env.client)
+		cluster := newFakeCNPGCluster(env.client, namespace, func(cluster *apiv1.Cluster) {
+			cluster.Status.Phase = apiv1.PhaseInplaceDeletePrimaryRestart
+			cluster.Status.ReadyInstances = cluster.Spec.Instances
+			cluster.Status.CurrentPrimary = cluster.Name + "-1"
+		})
+
+		result, err := env.clusterReconciler.handleSwitchover(
+			ctx, cluster, &managedResources{}, postgres.PostgresqlStatusList{})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(result).To(BeNil())
+
+		remoteCluster := &apiv1.Cluster{}
+		err = env.client.Get(ctx, types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}, remoteCluster)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(remoteCluster.Status.Phase).To(Equal(apiv1.PhaseHealthy))
+		Expect(meta.FindStatusCondition(remoteCluster.Status.Conditions, string(apiv1.ConditionClusterReady))).To(BeNil())
 	})
 
 	It("makes sure that getManagedResources works correctly", func() {
@@ -238,6 +360,40 @@ var _ = Describe("updateClusterStatusThatRequiresInstancesState tests", func() {
 		Expect(condition.Status).To(Equal(metav1.ConditionFalse))
 		Expect(condition.Reason).To(Equal("NotFound"))
 		Expect(condition.Message).To(Equal("No instances are present in the cluster to report a system ID."))
+	})
+
+	It("tells that no instance is promotable while only diverged instances are active", func(ctx SpecContext) {
+		noPromotableInstance := func() *metav1.Condition {
+			stored := &apiv1.Cluster{}
+			Expect(env.client.Get(ctx, client.ObjectKeyFromObject(cluster), stored)).To(Succeed())
+			return meta.FindStatusCondition(stored.Status.Conditions, string(apiv1.ConditionNoPromotableInstance))
+		}
+		primary := postgres.PostgresqlStatus{
+			Pod:       &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-1"}},
+			IsPrimary: true,
+		}
+		// A diverged instance is fenced: PostgreSQL is down, so it reports no divergence
+		diverged := postgres.PostgresqlStatus{
+			Pod:                &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-2"}},
+			IsFenced:           true,
+			MightBeUnavailable: true,
+		}
+		cluster.Status.CurrentPrimary = "pod-1"
+		cluster.Status.DivergedInstances = map[apiv1.PodName]apiv1.DivergedInstanceStatus{"pod-2": {}}
+
+		err := env.clusterReconciler.updateClusterStatusThatRequiresInstancesState(ctx, cluster,
+			postgres.PostgresqlStatusList{Items: []postgres.PostgresqlStatus{diverged}})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(noPromotableInstance()).ToNot(BeNil())
+		Expect(noPromotableInstance().Status).To(Equal(metav1.ConditionTrue))
+		Expect(noPromotableInstance().Message).To(Equal(
+			"No instance can replace the primary pod-1: the only active instances are diverged, " +
+				"and a diverged instance is never promoted: pod-2"))
+
+		err = env.clusterReconciler.updateClusterStatusThatRequiresInstancesState(ctx, cluster,
+			postgres.PostgresqlStatusList{Items: []postgres.PostgresqlStatus{primary, diverged}})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(noPromotableInstance()).To(BeNil())
 	})
 
 	It("should handle instances without SystemID", func(ctx SpecContext) {
@@ -450,6 +606,46 @@ var _ = Describe("updateClusterStatusThatRequiresInstancesState tests", func() {
 		condition := meta.FindStatusCondition(persisted.Status.Conditions, string(apiv1.ConditionConsistentSystemID))
 		Expect(condition).ToNot(BeNil())
 		Expect(condition.Message).To(Equal("No instances are present in the cluster to report a system ID."))
+	})
+
+	// A second pass over the same instances, where the in-place deletion from
+	// the DivergedInstances map is the only change the persist gate can see.
+	It("persists the removal of a divergence once the replica no longer reports it", func(ctx SpecContext) {
+		statuses := postgres.PostgresqlStatusList{Items: []postgres.PostgresqlStatus{
+			{
+				Pod:        &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "primary", Namespace: cluster.Namespace}},
+				IsPrimary:  true,
+				IsPodReady: true,
+				TimeLineID: 2,
+			},
+			{
+				Pod:        &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "replica-healed", Namespace: cluster.Namespace}},
+				TimeLineID: 2,
+			},
+			{
+				Pod:        &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "replica-diverged", Namespace: cluster.Namespace}},
+				TimeLineID: 1,
+				Divergence: &postgres.TimelineDivergence{
+					TimeLineID: 1, PrimaryTimeLineID: 2, ForkLSN: "0/7000110", ReplayLSN: "0/7500000",
+				},
+			},
+		}}
+		Expect(env.clusterReconciler.updateClusterStatusThatRequiresInstancesState(ctx, cluster, statuses)).To(Succeed())
+
+		// a stale entry left over from before the replica was rebuilt
+		cluster.Status.DivergedInstances["replica-healed"] = apiv1.DivergedInstanceStatus{
+			TimeLineID: 1, PrimaryTimeLineID: 2,
+		}
+		Expect(env.client.Status().Update(ctx, cluster)).To(Succeed())
+		Expect(env.client.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+
+		err := env.clusterReconciler.updateClusterStatusThatRequiresInstancesState(ctx, cluster, statuses)
+		Expect(err).ToNot(HaveOccurred())
+
+		var fresh apiv1.Cluster
+		Expect(env.client.Get(ctx, client.ObjectKeyFromObject(cluster), &fresh)).To(Succeed())
+		Expect(fresh.Status.DivergedInstances).ToNot(HaveKey(apiv1.PodName("replica-healed")))
+		Expect(fresh.Status.DivergedInstances).To(HaveKey(apiv1.PodName("replica-diverged")))
 	})
 
 	Context("Pod termination reason detection", func() {

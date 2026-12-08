@@ -252,8 +252,9 @@ CloudNativePG manages the following predefined annotations:
 :   Hash of the pooler resource.
 
 `cnpg.io/position`
-:   Position of the primary in the WAL. Read-only, set by the instance manager
-    on the primary `Lease` object.
+:   Position of the primary in the WAL, set by the instance manager on the
+    primary `Lease` object. It must not be edited, and can only be removed as
+    described in [Promotion held back](failover.md#promotion-held-back).
     See [Position of the primary](failover.md#position-of-the-primary) for details.
 
 `cnpg.io/pvcStatus`
@@ -289,7 +290,8 @@ CloudNativePG manages the following predefined annotations:
 `cnpg.io/skipEmptyWalArchiveCheck`
 :   When set to `enabled` on a `Cluster` resource, the operator disables the check
     that ensures that the WAL archive is empty before writing data. Use at your own
-    risk.
+    risk. Allowed values are `enabled` and `disabled`. Any other value keeps the
+    check enabled, and creating or updating the `Cluster` returns a warning.
 
 `cnpg.io/skipWalArchiving`
 :   When set to `enabled` on a `Cluster` resource, the operator disables WAL archiving.
